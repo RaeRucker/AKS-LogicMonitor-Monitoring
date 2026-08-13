@@ -1,0 +1,15 @@
+# Environment-neutral example values.
+# Replace placeholders locally. Do not commit production credentials or IDs.
+
+argus:
+  clusterName: "<AKS_CLUSTER_NAME>"
+  clusterTreeParentID: <LOGICMONITOR_PARENT_ID>
+  resourceContainerID: <LOGICMONITOR_RESOURCE_CONTAINER_ID>
+
+  monitoring:
+    disable: []
+
+global:
+  account: "<LOGICMONITOR_ACCOUNT>"
+  accessID: "<LOGICMONITOR_ACCESS_ID>"
+  accessKey: "<LOGICMONITOR_ACCESS_KEY>"

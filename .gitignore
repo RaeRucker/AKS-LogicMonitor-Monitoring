@@ -1,0 +1,22 @@
+# Local environment values
+values.local.yaml
+values.prod.yaml
+values.dev.yaml
+*.secret.yaml
+*.secrets.yaml
+
+# Credentials / environment exports
+.env
+.env.*
+*.kubeconfig
+
+# Logs and captures
+*.log
+*.out
+logs/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

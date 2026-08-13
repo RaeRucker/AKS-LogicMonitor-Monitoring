@@ -1,0 +1,40 @@
+# Example Argus tuning profile for environments experiencing elevated
+# LogicMonitor / Kubernetes API activity.
+#
+# Validate these keys against the installed chart before use.
+# Tune progressively and verify monitoring coverage after each change.
+
+argus:
+  clusterName: "<AKS_CLUSTER_NAME>"
+  clusterTreeParentID: <LOGICMONITOR_PARENT_ID>
+  resourceContainerID: <LOGICMONITOR_RESOURCE_CONTAINER_ID>
+
+  monitoring:
+    disable:
+      - "pods"
+      - "deployments"
+      - "services"
+      - "endpoints"
+      - "persistentvolumeclaims"
+      - "storageclasses"
+      - "configmaps"
+
+  daemons:
+    lmCacheSync:
+      interval: 4h
+
+    lmResourceSweeper:
+      interval: 120m
+
+    watcher:
+      bulkSyncInterval: 4h
+      runner:
+        poolSize: 5
+
+    worker:
+      poolSize: 5
+
+global:
+  account: "<LOGICMONITOR_ACCOUNT>"
+  accessID: "<LOGICMONITOR_ACCESS_ID>"
+  accessKey: "<LOGICMONITOR_ACCESS_KEY>"
