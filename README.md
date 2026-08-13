@@ -2,8 +2,6 @@
 
 A practical guide for connecting Azure Kubernetes Service (AKS) to LogicMonitor with the LM Container Helm chart, validating the deployment, inspecting every Helm setting available to you, and tuning Argus when Kubernetes monitoring creates unnecessary API load.
 
-This repository is intentionally environment-neutral. It contains no customer names, tenant IDs, subscription IDs, production cluster names, LogicMonitor credentials, or internal resource IDs.
-
 ## What this solves
 
 LogicMonitor's Kubernetes documentation is comprehensive, but the first deployment can be difficult if you are new to AKS, Helm, Argus, or Kubernetes authentication.
@@ -282,8 +280,6 @@ Finally, confirm the Kubernetes cluster and expected resources begin appearing i
 
 # See every Helm variable you can adjust
 
-This is the part that is easy to miss.
-
 There are three different views of Helm values, and they answer different questions.
 
 ## 1. What did I explicitly configure?
@@ -430,7 +426,7 @@ argus:
       - resourcequotas
 ```
 
-Disabling a resource type means fewer Kubernetes objects need to be discovered, reconciled, cached, and represented in LogicMonitor. That can reduce synchronization churn and lower the chance that a Kubernetes integration contributes to LogicMonitor account-level API throttling.
+**NOTE** Disabling a resource type means fewer Kubernetes objects need to be discovered, reconciled, cached, and represented in LogicMonitor. That can reduce synchronization churn and lower the chance that a Kubernetes integration contributes to LogicMonitor account-level API throttling.
 
 It can also change the monitored-resource footprint seen by LogicMonitor. Whether that changes cost depends on the licensing model attached to the account, so treat exclusions primarily as **scope and API-efficiency controls**, not guaranteed cost savings.
 
