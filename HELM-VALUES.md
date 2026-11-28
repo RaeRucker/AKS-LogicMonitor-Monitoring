@@ -1,85 +1,68 @@
-# Helm Values: What Can I Change?
+# Seeing the Helm values
 
-When troubleshooting or tuning LM Container, the phrase "show me the Helm values" can mean three different things.
+"Show me the Helm values" can mean three different things. Each one has its own command. Run them in Cloud Shell after step 3 of the [README](README.md).
 
-## User-supplied values
+## What you set
 
-Shows only the values explicitly provided to the installed release:
-
-```powershell
+```bash
 helm get values lmc -n logicmonitor -o yaml
 ```
 
-Use this when you want to know what your team intentionally overrode.
+This shows only the values you passed in with `-f` or `--set`. Use it to see what you changed from the defaults.
 
-## Computed values
+## What the release is using
 
-Shows the release values after Helm combines your overrides with chart defaults:
-
-```powershell
+```bash
 helm get values lmc -n logicmonitor -a -o yaml
 ```
 
-Use this when you want to know what the installed release is actually using.
+`-a` adds the chart defaults to your values, so you see the full set the release is running with. This is usually the quickest one when something isn't working.
 
-## Every default value exposed by the chart
+## Every setting the chart has
 
-First identify the chart version:
+1. Find the chart version you're on:
 
-```powershell
-helm list -n logicmonitor
-```
+   ```bash
+   helm list -n logicmonitor
+   ```
 
-Then inspect that exact chart version:
+   The version is the number at the end of the `CHART` column, like `lm-container-13.7.0`.
 
-```powershell
-helm show values logicmonitor/lm-container --version "<CHART_VERSION>"
-```
+2. Show the defaults for that exact version:
 
-Export it for review:
+   ```bash
+   helm show values logicmonitor/lm-container --version "<CHART_VERSION>"
+   ```
 
-```powershell
-helm show values logicmonitor/lm-container `
-    --version "<CHART_VERSION>" `
-    > .\lm-container-default-values.yaml
-```
+3. To read it more easily, save it to a file and open it in the editor:
 
-This is the best command for discovering tunable options before creating an override.
+   ```bash
+   helm show values logicmonitor/lm-container --version "<CHART_VERSION>" > lm-container-default-values.yaml
+   code lm-container-default-values.yaml
+   ```
 
-## Rendered release details
+   To download it, use Manage files → Download in the Cloud Shell toolbar and enter the file's path.
 
-All release information:
+Settings for Argus sit under `argus:` and settings for the Collectorset Controller under `collectorset-controller:`.
 
-```powershell
-helm get all lmc -n logicmonitor
-```
+## Other release details
 
-Rendered Kubernetes manifests only:
+| Command | What it shows |
+|---|---|
+| `helm status lmc -n logicmonitor --show-resources` | Release status and the Kubernetes objects it created |
+| `helm get manifest lmc -n logicmonitor` | The Kubernetes YAML Helm applied |
+| `helm get all lmc -n logicmonitor` | Values, notes, hooks and manifests together |
+| `helm history lmc -n logicmonitor` | Every upgrade and rollback with its revision number |
 
-```powershell
-helm get manifest lmc -n logicmonitor
-```
+## Changing a setting
 
-Release status:
+1. Run `helm list` and note the chart version.
+2. Run `helm get values -a` and save the output, so you have a copy of what it was before.
+3. Run `helm show values` for that version and find the setting you want.
+4. Add only that setting to `values.local.yaml`.
+5. Run the upgrade from [Changing a setting later](README.md#changing-a-setting-later).
+6. Check the pods, the Argus log and LogicMonitor.
 
-```powershell
-helm status lmc -n logicmonitor --show-resources
-```
+Setting names can change between chart versions. Don't assume a setting from another version works on yours.
 
-Revision history:
-
-```powershell
-helm history lmc -n logicmonitor
-```
-
-## Recommended workflow
-
-1. `helm list` to record the chart version.
-2. `helm get values` to capture your overrides.
-3. `helm get values -a` to capture the computed state.
-4. `helm show values` for the exact chart version to see available settings.
-5. Put only the settings you want to change into your local override file.
-6. Apply them with `helm upgrade`.
-7. Validate pods, logs, LogicMonitor discovery, and API behavior.
-
-Do not assume value paths from another LM Container release are valid for yours.
+`helm get values` doesn't show your access key, because the key is in the Kubernetes secret and not in the values.

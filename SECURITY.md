@@ -1,23 +1,23 @@
 # Security
 
-## Do not commit secrets
+## Keep keys out of git
 
-Keep the following out of Git history:
+The LogicMonitor access ID and access key go in a Kubernetes secret, never in a values file. The README's step 5 shows how.
 
-- LogicMonitor access IDs and access keys
-- Azure tenant IDs and subscription IDs
-- Customer or company names
-- Production AKS cluster names
-- Internal resource group names
-- LogicMonitor resource/container IDs tied to a real environment
-- kubeconfig files or authentication tokens
+Don't commit any of these either:
 
-Use the placeholders in the example files and create local copies for real environments.
+- `values.local.yaml` or any other filled-in values file
+- Azure tenant IDs, subscription IDs or resource group names
+- real cluster names or LogicMonitor portal names
+- LogicMonitor group IDs from a real portal
+- kubeconfig files or tokens
 
-## If a credential is exposed
+`.gitignore` already skips `values.local.yaml`, `.env` files and `*.kubeconfig`.
 
-Treat it as compromised. Revoke or rotate it in the source system and remove it from any published Git history before continuing.
+## If a key leaks
 
-## Context validation
+Treat it as compromised. Turn off or delete the API token in LogicMonitor, create a new one, and update the Kubernetes secret. If the key was pushed to GitHub, deleting the file isn't enough. It's still in the history.
 
-Destructive Kubernetes operations should only be performed after confirming both the Azure subscription and active Kubernetes context.
+## Before you change anything
+
+Run `kubectl config current-context` and check it's the cluster you mean to change. Do this before every upgrade, restart or delete.

@@ -1,606 +1,343 @@
 # AKS LogicMonitor Container Monitoring
 
-A practical guide for connecting Azure Kubernetes Service (AKS) to LogicMonitor with the LM Container Helm chart, validating the deployment, inspecting every Helm setting available to you, and tuning Argus when Kubernetes monitoring creates unnecessary API load.
+How to add an Azure Kubernetes Service (AKS) cluster to LogicMonitor with the LM Container Helm chart, check that it worked, and tune it so it makes fewer API calls.
 
-## What this solves
+Everything runs from Azure Cloud Shell, which already has `kubectl` and `helm`. Nothing needs installing.
 
-LogicMonitor's Kubernetes documentation is comprehensive, but the first deployment can be difficult if you are new to AKS, Helm, Argus, or Kubernetes authentication.
+## What it does
 
-This repo reduces the process to an operator-friendly workflow:
+The LM Container chart installs LogicMonitor's monitoring components into the cluster. They find the cluster's nodes, pods and services and add them to your LogicMonitor portal, then collect metrics for them.
 
-```text
-Azure access
-    |
-    v
-Connect kubectl to AKS
-    |
-    v
-Add LogicMonitor Helm repository
-    |
-    v
-Create local values file
-    |
-    v
-Install LM Container chart
-    |
-    +-- Argus
-    +-- Collectorset Controller
-    +-- LogicMonitor Collectors
-    +-- kube-state-metrics
-    |
-    v
-Validate monitoring
-    |
-    v
-Tune scope / API activity if needed
-```
+| Component | What it does |
+|---|---|
+| Argus | Watches the Kubernetes API and adds, updates and removes resources in LogicMonitor |
+| Collectorset Controller | Creates and manages the LogicMonitor collectors in the cluster |
+| LogicMonitor collectors | Collect the metrics and send them to the portal |
+| kube-state-metrics | Gives the collectors extra data about deployments, replica sets and other objects |
 
-LogicMonitor now recommends the unified **LM Container Helm chart** rather than installing the older standalone Argus and Collectorset-Controller charts separately. The unified chart installs the components required for Kubernetes monitoring together.
+This repo covers:
 
----
+- the access you need in Azure, LogicMonitor and Kubernetes
+- an install that keeps the LogicMonitor API key in a Kubernetes secret instead of a values file
+- how to see every Helm setting the chart has, in [`HELM-VALUES.md`](HELM-VALUES.md)
+- an example tuning profile that makes Argus sync less often and run fewer workers at once
 
-# Install from scratch
+The release name `lmc` and the namespace `logicmonitor` match LogicMonitor's own install guide. Use the same ones so their docs and these commands line up.
 
-## 1. Use Azure Cloud Shell or prepare a workstation
+## Permissions
 
-The simplest path is **Azure Cloud Shell (PowerShell)** because Azure authentication and Kubernetes tooling are already available in the browser session.
+You need these before you start.
 
-Confirm the tools you will use:
+| Who | Role | Where it's assigned | Why |
+|---|---|---|---|
+| You | Azure Kubernetes Service Cluster User Role | The AKS cluster | To download the cluster's kubeconfig with `az aks get-credentials` |
+| You | Azure Kubernetes Service RBAC Cluster Admin, or `cluster-admin` in Kubernetes RBAC | The AKS cluster | To create the namespace, secret, ClusterRoles and the CollectorSet custom resource the chart installs |
+| The LogicMonitor user that owns the API token | Administrator, or a custom role with Manage on the target resource group, a collector group, a dashboard group and LogicModules, plus View on all collector groups | LogicMonitor portal, Settings → Users & Roles | So Argus can create the cluster's groups and resources |
+| The Argus and collector service accounts | ClusterRoles the chart creates | The cluster, created by Helm | So they can read pods, nodes, services and other objects |
 
-```powershell
-az --version
-kubectl version --client
-kubelogin --version
-helm version
-```
+Kubeconfig is the file `kubectl` uses to find and sign in to a cluster. Azure RBAC for Kubernetes is the AKS setting that lets Azure role assignments control what you can do inside the cluster. If your cluster uses plain Kubernetes RBAC instead, a cluster admin needs to bind you to `cluster-admin` or to LogicMonitor's minimum install role. LogicMonitor lists that role on its [required permissions page](https://www.logicmonitor.com/support/kubernetes-monitoring-considerations-and-required-permissions).
 
-LogicMonitor's current Kubernetes support matrix specifies **Helm 3** for LM Container deployments. Check your Helm version before continuing.
+Avoid the Azure Kubernetes Service Cluster Admin Role unless you have no other option. It hands out a local admin kubeconfig that skips Microsoft Entra ID, and many clusters have local accounts turned off.
 
-If you are using your own workstation, install the Azure CLI, kubectl, kubelogin, and a LogicMonitor-supported Helm version first.
+The chart creates the service account roles for you because `rbac.create` is `true` by default. Argus gets read, list and watch on pods, nodes, services, namespaces, secrets and similar objects, and update on the same set. The collectors get read access to pods, nodes, node metrics and events.
 
-## 2. Sign in to Azure and select the correct subscription
+## What to change for your environment
 
-```powershell
-az login --tenant "<TENANT_ID>"
-az account set --subscription "<SUBSCRIPTION_ID>"
-```
+| Setting | What to put in |
+|---|---|
+| Resource group and cluster name | Used in step 3. The Azure resource group and AKS cluster name, like `rg-aks-demo` and `aks-demo-eastus2`. |
+| LogicMonitor portal name | The first part of your portal URL. For `https://contoso.logicmonitor.com` it's `contoso`. Goes in the secret in step 5. |
+| Access ID | From the API token in step 1. Goes in the secret in step 5. |
+| Access key | From the API token in step 1. Goes in the secret in step 5. Never put it in a values file. |
+| `global.userDefinedSecret` | Name of the Kubernetes secret that holds the three values above. Default in the example is `lm-credentials`. Lives in `values.local.yaml`. |
+| `argus.clusterName` | The name the cluster gets in LogicMonitor, like `aks-demo-eastus2`. Lives in `values.local.yaml`. Don't change it after install. LogicMonitor ties the cluster's history to this name. |
+| `argus.clusterTreeParentID` | The number ID of the resource group the cluster goes under. `1` is the root group. Lives in `values.local.yaml`. |
+| `argus.resourceContainerID` | The number ID of the resource group Argus is allowed to add resources to. Required if the token's user isn't an Administrator. Lives in `values.local.yaml`. |
+| Chart version | Used in step 8 with `--version`. The exact version from step 6, like `13.7.0`. |
+| Tuning values | Optional. See [Reducing API load](#reducing-api-load). |
 
-Confirm where you are before touching Kubernetes:
+Your filled-in values file is `values.local.yaml`. It's in `.gitignore` so it doesn't get committed by accident. It holds no keys either. Keys go in the Kubernetes secret only.
 
-```powershell
-az account show --query "{Name:name, Subscription:id, Tenant:tenantId}" -o table
-```
+## Setup
 
-## 3. Connect kubectl to the AKS cluster
+### Step 1. Get what you need from LogicMonitor
 
-```powershell
-az aks get-credentials `
-    --resource-group "<RESOURCE_GROUP>" `
-    --name "<AKS_CLUSTER_NAME>" `
-    --overwrite-existing
-```
+1. Sign in to your LogicMonitor portal.
+2. Go to Settings → Users & Roles → LMv1 API Tokens and add a token for the user from the permissions table.
+3. Copy the Access ID and Access Key before you save. The key isn't shown again after that.
+4. Go to Resources and select the group you want the cluster under.
+5. Open its Info tab and note the `system.deviceGroupId` value. That's your `argus.clusterTreeParentID`. If you're not an Administrator, use the same ID for `argus.resourceContainerID`, or the ID of the group your role can manage.
 
-Confirm the Kubernetes context and cluster access:
+Store the access key in a password manager until step 5.
 
-```powershell
-kubectl config current-context
-kubectl get nodes
-kubectl cluster-info
-```
+### Step 2. Open Cloud Shell
 
-Do not continue unless the context is the cluster you intended to modify.
+1. In the Azure portal, click the Cloud Shell icon in the top bar.
+2. Pick Bash.
+3. Select the subscription the cluster is in:
 
-For modern Microsoft Entra-integrated AKS clusters, `az aks get-credentials` normally configures the kubelogin exec-plugin format automatically. If authentication is stale or your environment requires an explicit refresh, use:
+   ```bash
+   az account set --subscription "<SUBSCRIPTION_ID>"
+   az account show --query "{Name:name, Subscription:id}" -o table
+   ```
 
-```powershell
-kubelogin remove-cache-dir
-kubelogin convert-kubeconfig -l azurecli --tenant-id "<TENANT_ID>"
-```
+   You should see the subscription you meant to use.
+4. Check the tools:
 
-This repository also includes a helper that performs the connection and context validation:
+   ```bash
+   kubectl version --client
+   helm version
+   ```
 
-```powershell
-.\scripts\Connect-Aks.ps1 `
-    -TenantId "<TENANT_ID>" `
-    -SubscriptionId "<SUBSCRIPTION_ID>" `
-    -ResourceGroup "<RESOURCE_GROUP>" `
-    -ClusterName "<AKS_CLUSTER_NAME>"
-```
+   Both should print a version. LogicMonitor's charts need Helm 3.
 
-## 4. Confirm you have enough Kubernetes access
+### Step 3. Connect to the cluster
 
-Before installing anything, check the permissions needed to create and manage the monitoring workloads:
+1. Download the kubeconfig:
 
-```powershell
+   ```bash
+   az aks get-credentials --resource-group "<RESOURCE_GROUP>" --name "<AKS_CLUSTER_NAME>" --overwrite-existing
+   ```
+
+2. Check you're on the right cluster:
+
+   ```bash
+   kubectl config current-context
+   kubectl get nodes
+   ```
+
+   The context should be your cluster's name and every node should show `Ready`. On a Microsoft Entra ID cluster you may get a sign-in prompt the first time. Follow it.
+
+Don't go on until the context is the cluster you mean to change.
+
+### Step 4. Check your Kubernetes access
+
+```bash
 kubectl auth can-i create namespaces
-kubectl auth can-i create deployments -A
-kubectl auth can-i create statefulsets -A
+kubectl auth can-i create secrets -n logicmonitor
 kubectl auth can-i create clusterroles
 kubectl auth can-i create clusterrolebindings
+kubectl auth can-i create customresourcedefinitions
 ```
 
-If these return `no`, stop and correct the AKS RBAC assignment before continuing.
+Every line should say `yes`. If any say `no`, fix your role in the permissions table first.
 
-## 5. Create a LogicMonitor API token
+### Step 5. Create the namespace and the secret
 
-In LogicMonitor, create an LMv1 API token with access to the resource groups where the Kubernetes cluster and discovered resources will be created.
+1. Create the namespace:
 
-LogicMonitor's current installation flow places this under:
+   ```bash
+   kubectl create namespace logicmonitor
+   ```
 
-```text
-Settings > Users & Roles > LMv1 API Tokens
-```
+2. Read the three values into the shell. The access key prompt doesn't echo, so it stays out of your screen and your shell history.
 
-You will need:
+   ```bash
+   read -rp "Portal name: " LM_ACCOUNT
+   read -rp "Access ID: " LM_ACCESS_ID
+   read -rsp "Access key: " LM_ACCESS_KEY; echo
+   ```
 
-```text
-LogicMonitor account name
-Access ID
-Access Key
-Target group / container IDs
-```
+3. Create the secret:
 
-Do not place real credentials in the example files committed to Git.
+   ```bash
+   kubectl create secret generic lm-credentials -n logicmonitor \
+     --from-literal=account="$LM_ACCOUNT" \
+     --from-literal=accessID="$LM_ACCESS_ID" \
+     --from-literal=accessKey="$LM_ACCESS_KEY"
+   unset LM_ACCOUNT LM_ACCESS_ID LM_ACCESS_KEY
+   ```
 
-## 6. Add the LogicMonitor Helm repository
+4. Check it:
 
-```powershell
+   ```bash
+   kubectl get secret lm-credentials -n logicmonitor
+   ```
+
+   You should see `lm-credentials` with `DATA` set to `3`.
+
+The secret must be in the same namespace the chart goes in. Using a secret this way needs chart version 5.0.0 or later.
+
+### Step 6. Add the LogicMonitor Helm repo
+
+```bash
 helm repo add logicmonitor https://logicmonitor.github.io/helm-charts
 helm repo update logicmonitor
+helm search repo logicmonitor/lm-container
 ```
 
-Confirm the LM Container chart is available:
+You should see `logicmonitor/lm-container` with a chart version. Note it down. Pinning an exact version means nothing changes until you choose to upgrade.
 
-```powershell
-helm search repo -r logicmonitor/lm-container
+### Step 7. Create your values file
+
+1. Get this repo into Cloud Shell:
+
+   ```bash
+   git clone https://github.com/RaeRucker/AKS-LogicMonitor-Monitoring.git
+   cd AKS-LogicMonitor-Monitoring
+   cp values.example.yaml values.local.yaml
+   ```
+
+2. Open it in the Cloud Shell editor:
+
+   ```bash
+   code values.local.yaml
+   ```
+
+3. Fill in `argus.clusterName`, `argus.clusterTreeParentID` and `argus.resourceContainerID`. The IDs are numbers with no quotes.
+4. Leave `global.userDefinedSecret` as `lm-credentials` unless you named the secret something else.
+5. Save with Ctrl+S.
+
+### Step 8. Install the chart
+
+```bash
+helm upgrade --install --debug --wait --timeout 10m \
+  --namespace logicmonitor \
+  -f values.local.yaml \
+  lmc \
+  --version "<CHART_VERSION>" \
+  logicmonitor/lm-container
 ```
 
-To see every version available in the repository:
+It can take a few minutes. When it's done, Helm prints `STATUS: deployed`.
 
-```powershell
-helm search repo logicmonitor/lm-container -l
+### Step 9. Check the pods
+
+```bash
+helm status lmc -n logicmonitor
+kubectl get pods -n logicmonitor
 ```
 
-Choose a chart version that is compatible with your Kubernetes version. Pinning an exact version makes changes easier to control and reproduce.
+Every pod should be `Running` with all containers ready. You should see an Argus pod, a Collectorset Controller pod, a kube-state-metrics pod and at least one collector pod. The collector pods can take a few more minutes to show up after the others.
 
-## 7. Create your local LM Container values file
+Check Argus's log for errors:
 
-Copy the safe example:
-
-```powershell
-Copy-Item .\values.example.yaml .\values.local.yaml
+```bash
+kubectl logs -n logicmonitor -l "app.kubernetes.io/name=argus,app.kubernetes.io/instance=lmc" --tail=100
 ```
 
-Edit `values.local.yaml`:
+### Step 10. Check LogicMonitor
 
-```yaml
-argus:
-  clusterName: "<FRIENDLY_CLUSTER_NAME>"
-  clusterTreeParentID: <LOGICMONITOR_PARENT_GROUP_ID>
-  resourceContainerID: <LOGICMONITOR_RESOURCE_CONTAINER_ID>
+1. In the portal, go to Resources and open the parent group from step 1.
+2. You should see a new group named `Kubernetes Cluster: <your clusterName>`.
+3. Open it. Nodes show up first, then pods and services grouped by namespace.
+4. Go to Settings → Collectors. You should see a collector group for the cluster with its collectors listed and up.
 
-  monitoring:
-    disable: []
+Data starts filling in over the next several minutes.
 
-global:
-  account: "<LOGICMONITOR_ACCOUNT>"
-  accessID: "<LOGICMONITOR_ACCESS_ID>"
-  accessKey: "<LOGICMONITOR_ACCESS_KEY>"
+## Changing a setting later
+
+Change the setting in `values.local.yaml` and run the upgrade again with the same release name, namespace and chart version:
+
+```bash
+helm upgrade --wait --namespace logicmonitor -f values.local.yaml lmc --version "<CHART_VERSION>" logicmonitor/lm-container
 ```
 
-`values.local.yaml` is ignored by this repository's `.gitignore` because it contains environment-specific information and credentials.
+Then redo step 9. Don't edit the running Kubernetes objects by hand. The next Helm upgrade puts them back.
 
-### What the required values mean
+To see what settings exist and what's set right now, use [`HELM-VALUES.md`](HELM-VALUES.md).
 
-| Value | Purpose |
+To change the API token, update the secret and restart Argus and the Collectorset Controller:
+
+```bash
+kubectl rollout restart deployment -n logicmonitor -l "app.kubernetes.io/instance=lmc"
+```
+
+## Reducing API load
+
+Argus keeps LogicMonitor in sync with the cluster. In a busy cluster, frequent full syncs and lots of parallel workers can add up to a lot of LogicMonitor API calls. LogicMonitor rate limits its API, and every tool using the same portal shares those limits.
+
+[`values.rate-limit-tuned.example.yaml`](values.rate-limit-tuned.example.yaml) is an example that syncs less often and runs fewer workers. These are the settings it changes, with the defaults from the current chart:
+
+| Setting | Chart default | Example |
+|---|---|---|
+| `argus.daemons.lmCacheSync.interval` | `1h` | `4h` |
+| `argus.daemons.lmResourceSweeper.interval` | `10m` | `120m` |
+| `argus.daemons.watcher.bulkSyncInterval` | `30m` | `4h` |
+| `argus.daemons.watcher.runner.poolSize` | `10` | `5` |
+| `argus.daemons.worker.poolSize` | `10` | `5` |
+
+The trade-off is that changes in the cluster can take longer to show up in LogicMonitor, and deleted resources stay in the portal longer.
+
+The example also turns off monitoring for some resource types with `argus.monitoring.disable`. Turning off a type means Argus doesn't add those objects to LogicMonitor at all, so you lose monitoring for them. The example list turns off pods, deployments and services, which is a big cut. Start with an empty list and only add types you know you don't need.
+
+Newer chart versions already filter some high-churn types by default. Check the defaults for your chart version with `helm show values` before you add your own.
+
+Change one setting at a time, run the upgrade, and check that what you need still shows up in LogicMonitor.
+
+## If something goes wrong
+
+| What you see | What to check |
 |---|---|
-| `argus.clusterName` | Friendly name LogicMonitor uses for the monitored Kubernetes cluster |
-| `argus.clusterTreeParentID` | LogicMonitor resource group under which the Kubernetes cluster group is created |
-| `argus.resourceContainerID` | Resource group where Argus is allowed to create discovered Kubernetes resources |
-| `global.account` | LogicMonitor portal/account name |
-| `global.accessID` | LMv1 API token Access ID |
-| `global.accessKey` | LMv1 API token Access Key |
+| `az aks get-credentials` fails with AuthorizationFailed | You're missing Azure Kubernetes Service Cluster User Role on the cluster, or you're in the wrong subscription. Redo step 2. |
+| `kubectl get nodes` says Forbidden | You can reach the cluster but have no Kubernetes role. See the permissions table. |
+| `kubectl` says `kubelogin` is not found | Run `kubelogin --version`. If it's missing, run `az aks install-cli --install-location ~/bin/kubectl --kubelogin-install-location ~/bin/kubelogin` and open a new Cloud Shell session. |
+| `kubectl` keeps asking you to sign in or gives an expired token error | Run `az login` again, then redo step 3. |
+| Step 4 says `no` | Ask a cluster admin for the role in the permissions table. |
+| Helm says `A valid accessID is required in the provided secret` | The secret is missing a value or a key name is wrong. Key names are case sensitive: `account`, `accessID`, `accessKey`. Redo step 5. |
+| Helm says `A valid .Values.clusterName entry is required` | `argus.clusterName` is empty in `values.local.yaml`. |
+| Helm times out | Run `kubectl get pods -n logicmonitor` and `kubectl describe pod <pod> -n logicmonitor` to see which pod is stuck and why. |
+| Pods stuck in `Pending` | The nodes don't have enough CPU or memory free. Check `kubectl describe pod`. |
+| Argus log shows 401 or authentication errors | The access ID or key is wrong, or the token was turned off in LogicMonitor. Recreate the secret and restart the pods. |
+| Argus log shows 403 or insufficient permissions | The token's user can't manage the group in `argus.clusterTreeParentID` or `argus.resourceContainerID`. Non-admin users can't use the root group. |
+| Argus log shows 429 errors | The portal is hitting its API limit. See [Reducing API load](#reducing-api-load). |
+| Nothing shows up in LogicMonitor after 15 minutes | Check the Argus log, then check `argus.clusterTreeParentID` points at the group you're looking in. |
 
-## 8. Install Argus and the LM Container components into AKS
+A good first set of commands for any problem:
 
-The Helm client runs from Cloud Shell or your workstation. The chart then creates the LogicMonitor workloads **inside the AKS cluster**.
-
-This repo uses `lmc` as the Helm release name and `logicmonitor` as the namespace:
-
-```powershell
-helm upgrade --install `
-    --debug `
-    --wait `
-    --namespace "logicmonitor" `
-    --create-namespace `
-    -f .\values.local.yaml `
-    lmc `
-    --version "<CHART_VERSION>" `
-    logicmonitor/lm-container
-```
-
-If the install takes longer than Helm's wait period, retry with a longer timeout after checking the pod state:
-
-```powershell
-helm upgrade --install `
-    --debug `
-    --wait `
-    --timeout 10m `
-    --namespace "logicmonitor" `
-    --create-namespace `
-    -f .\values.local.yaml `
-    lmc `
-    --version "<CHART_VERSION>" `
-    logicmonitor/lm-container
-```
-
-## 9. Verify the installation
-
-Check the Helm release:
-
-```powershell
-helm status lmc -n logicmonitor --show-resources
-helm list -n logicmonitor
-```
-
-Check the Kubernetes workloads:
-
-```powershell
-kubectl get pods -n logicmonitor -o wide
-kubectl get deployments -n logicmonitor
-kubectl get statefulsets -n logicmonitor
-```
-
-Using the LogicMonitor labels:
-
-```powershell
-kubectl get pods -n logicmonitor -l "app.kubernetes.io/instance=lmc" -o wide
-kubectl get pods -n logicmonitor -l "app.kubernetes.io/name=argus,app.kubernetes.io/instance=lmc" -o wide
-kubectl get pods -n logicmonitor -l "app.kubernetes.io/name=collectorset-controller,app.kubernetes.io/instance=lmc" -o wide
-```
-
-Review Argus logs:
-
-```powershell
-kubectl logs `
-    -n logicmonitor `
-    -l "app.kubernetes.io/name=argus,app.kubernetes.io/instance=lmc" `
-    --tail=100
-```
-
-Or run the included health helper:
-
-```powershell
-.\scripts\Get-LmHealth.ps1
-```
-
-Finally, confirm the Kubernetes cluster and expected resources begin appearing in LogicMonitor.
-
----
-
-# See every Helm variable you can adjust
-
-There are three different views of Helm values, and they answer different questions.
-
-## 1. What did I explicitly configure?
-
-```powershell
-helm get values lmc -n logicmonitor -o yaml
-```
-
-This shows the values supplied to your installed release.
-
-## 2. What values is the installed release actually using?
-
-```powershell
-helm get values lmc -n logicmonitor -a -o yaml
-```
-
-`-a` includes the computed values, including defaults inherited from the chart.
-
-This is usually the fastest command when troubleshooting an existing cluster.
-
-## 3. What variables does this chart version allow me to configure?
-
-First identify the installed chart version:
-
-```powershell
-helm list -n logicmonitor
-```
-
-Then inspect the default values for that exact version:
-
-```powershell
-helm show values logicmonitor/lm-container --version "<CHART_VERSION>"
-```
-
-Save the full list to a file if you want to review it comfortably:
-
-```powershell
-helm show values logicmonitor/lm-container `
-    --version "<CHART_VERSION>" `
-    > .\lm-container-default-values.yaml
-```
-
-That file is the best starting point for discovering tunable settings such as:
-
-```text
-monitoring scope
-resource filters
-Argus behavior
-sync intervals
-worker concurrency
-collector settings
-kube-state-metrics settings
-logging
-resource requests / limits
-```
-
-For a complete release dump including values, notes, hooks, and rendered Kubernetes manifests:
-
-```powershell
-helm get all lmc -n logicmonitor
-```
-
-To inspect only what Helm rendered into Kubernetes:
-
-```powershell
-helm get manifest lmc -n logicmonitor
-```
-
-To review previous changes:
-
-```powershell
-helm history lmc -n logicmonitor
-```
-
-The repo includes a helper that exports these views for you:
-
-```powershell
-.\scripts\Export-LmValues.ps1
-```
-
-See [`docs/HELM-VALUES.md`](docs/HELM-VALUES.md) for a short explanation of when to use each command.
-
----
-
-# Changing LM Container settings safely
-
-Do not edit running Kubernetes objects by hand when the setting belongs to the Helm chart. Put the override in a values file and let Helm manage the change.
-
-Example:
-
-```yaml
-argus:
-  monitoring:
-    disable:
-      - configmaps
-      - endpoints
-```
-
-Apply the new values using the **same release name, namespace, chart, and chart version**:
-
-```powershell
-helm upgrade `
-    --wait `
-    --namespace logicmonitor `
-    -f .\values.local.yaml `
-    lmc `
-    --version "<CHART_VERSION>" `
-    logicmonitor/lm-container
-```
-
-Validate after every change:
-
-```powershell
+```bash
+kubectl config current-context
 helm status lmc -n logicmonitor
 kubectl get pods -n logicmonitor -o wide
 kubectl logs -n logicmonitor -l "app.kubernetes.io/name=argus,app.kubernetes.io/instance=lmc" --tail=200
 ```
 
----
+## How it's built
 
-# API throttling and monitoring scope
+A few choices worth explaining:
 
-Argus discovers Kubernetes resources and synchronizes them with LogicMonitor. In active clusters, the combination of many monitored object types, frequent broad synchronization, and high worker concurrency can create unnecessary API traffic.
+- The API key lives in a Kubernetes secret that you create by hand, and the values file only names it. With `global.userDefinedSecret` set, the chart doesn't create its own secret and doesn't need the key in any file. That keeps keys out of git and out of `helm get values`.
+- The key is typed at a hidden prompt so it doesn't end up in Cloud Shell's history file.
+- The example tuning only touches Argus sync timing and worker counts. It doesn't change what the collectors collect.
 
-The `argus.monitoring.disable` list is therefore an important operational control.
+## Files
 
-Example:
+| File | What it is |
+|---|---|
+| `values.example.yaml` | The values file to copy to `values.local.yaml`. Placeholders only. |
+| `values.rate-limit-tuned.example.yaml` | The same plus the tuning settings from [Reducing API load](#reducing-api-load). |
+| `HELM-VALUES.md` | How to see the settings you set, the settings in use, and every setting the chart has. |
+| `SECURITY.md` | What not to commit and what to do if a key leaks. |
+| `.github/workflows/ci.yml` | The checks below. |
+| `.yamllint.yml` | yamllint settings used by CI. |
 
-```yaml
-argus:
-  monitoring:
-    disable:
-      - pods
-      - deployments
-      - services
-      - endpoints
-      - persistentvolumeclaims
-      - storageclasses
-      - configmaps
-      - clusterroles
-      - clusterrolebindings
-      - serviceaccounts
-      - secrets
-      - resourcequotas
-```
+## Checks
 
-**NOTE** Disabling a resource type means fewer Kubernetes objects need to be discovered, reconciled, cached, and represented in LogicMonitor. That can reduce synchronization churn and lower the chance that a Kubernetes integration contributes to LogicMonitor account-level API throttling.
+CI runs on every push to main and on every pull request. It fails if any of these happen:
 
-It can also change the monitored-resource footprint seen by LogicMonitor. Whether that changes cost depends on the licensing model attached to the account, so treat exclusions primarily as **scope and API-efficiency controls**, not guaranteed cost savings.
+- a YAML file has a syntax error or fails yamllint
+- a values file sets `accessID`, `accessKey` or `account`
+- gitleaks finds a secret
 
-Newer LM Container releases also ship with default filtering/disabled-resource behavior for several non-essential or high-churn object types. Always inspect the defaults for the chart version you are actually running before adding your own exclusions.
+CI doesn't install the chart. Nothing here has been run against a cluster in CI.
 
-## Example rate-limit tuning profile
+## Known gaps
 
-The included [`values.rate-limit-tuned.example.yaml`](values.rate-limit-tuned.example.yaml) demonstrates the tuning pattern used in a real deployment:
+- The resource type names in the example `argus.monitoring.disable` list aren't checked against the chart. LogicMonitor's docs only show `replicasets` as an example.
+- The tuning values are a starting point, not measured results. The right numbers depend on the size of your cluster and how many other tools use your portal's API.
+- Chart defaults change between versions. The defaults in the tuning table are from the chart's current values file.
+- Cloud Shell sessions end after 20 minutes without activity. If that happens mid-install, open a new session, redo step 3 and run step 8 again.
 
-```yaml
-argus:
-  daemons:
-    lmCacheSync:
-      interval: 4h
+## References
 
-    lmResourceSweeper:
-      interval: 120m
+- [Installing the LM Container Helm Chart](https://www.logicmonitor.com/support/installing-the-lm-container-helm-chart)
+- [User Defined Secrets in LM Container](https://www.logicmonitor.com/support/user-defined-secrets-in-lm-container)
+- [Kubernetes Monitoring Considerations and Required Permissions](https://www.logicmonitor.com/support/kubernetes-monitoring-considerations-and-required-permissions)
+- [Disabling Resources from Monitoring](https://www.logicmonitor.com/support/disabling-resources-from-monitoring)
+- [Default Filtering for Kubernetes Resources](https://www.logicmonitor.com/support/default-filtering-for-kubernetes-resources)
+- [Support Matrix for Kubernetes Monitoring](https://www.logicmonitor.com/support/monitoring/containers/kubernetes/support-matrix-for-kubernetes-monitoring)
+- [LogicMonitor Helm charts source](https://github.com/logicmonitor/helm-charts)
+- [Use Azure RBAC for Kubernetes authorization](https://learn.microsoft.com/azure/aks/manage-azure-rbac)
+- [Microsoft Entra ID authentication for AKS](https://learn.microsoft.com/azure/aks/entra-id-control-plane-authentication)
 
-    watcher:
-      bulkSyncInterval: 4h
-      runner:
-        poolSize: 5
-
-    worker:
-      poolSize: 5
-```
-
-The intent is simple:
-
-```text
-less frequent broad synchronization
-            +
-lower processing concurrency
-            +
-only monitor useful resource types
-            =
-smoother API activity
-```
-
-Do not copy tuning values blindly. Helm schemas and defaults change between LM Container releases. Inspect your chart first, change one category at a time, and verify monitoring coverage after each change.
-
-See [`docs/RATE-LIMIT-TUNING.md`](docs/RATE-LIMIT-TUNING.md).
-
----
-
-# Day-two operations
-
-Useful commands after the deployment is running:
-
-### Current context
-
-```powershell
-az account show --query "{Name:name, Subscription:id, Tenant:tenantId}" -o table
-kubectl config current-context
-kubectl get nodes
-```
-
-### All LogicMonitor pods
-
-```powershell
-kubectl get pods -n logicmonitor -l "app.kubernetes.io/instance=lmc" -o wide
-```
-
-### Follow Argus logs
-
-```powershell
-kubectl logs -n logicmonitor -l "app.kubernetes.io/name=argus,app.kubernetes.io/instance=lmc" -f
-```
-
-### View Argus cache ConfigMaps
-
-```powershell
-kubectl get configmaps -n logicmonitor -l "app.kubernetes.io/name=argus,app.kubernetes.io/instance=lmc,argus.logicmonitor.com/cache==true"
-```
-
-### Restart Argus cleanly
-
-```powershell
-kubectl rollout restart deployment -n logicmonitor -l "app.kubernetes.io/name=argus,app.kubernetes.io/instance=lmc"
-```
-
-### Restart Collectorset Controller
-
-```powershell
-kubectl rollout restart deployment -n logicmonitor -l "app.kubernetes.io/name=collectorset-controller,app.kubernetes.io/instance=lmc"
-```
-
-### Rebuild the Argus cache
-
-Use the guarded helper rather than deleting cache objects manually:
-
-```powershell
-.\scripts\Rebuild-ArgusCache.ps1
-```
-
-More commands are documented in [`docs/OPERATIONS.md`](docs/OPERATIONS.md).
-
----
-
-# Troubleshooting
-
-Common issues covered in [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md):
-
-- wrong Azure tenant or subscription
-- wrong kubectl context
-- expired / stale kubelogin authentication
-- insufficient AKS RBAC permissions
-- local AKS admin accounts disabled
-- LogicMonitor pods not becoming ready
-- Argus cache inconsistencies
-- Helm install / upgrade timeouts
-- API throttling and synchronization pressure
-
-A good first diagnostic set is:
-
-```powershell
-az account show --query "{Name:name, Subscription:id, Tenant:tenantId}" -o table
-kubectl config current-context
-kubectl get nodes
-helm status lmc -n logicmonitor
-kubectl get pods -n logicmonitor -o wide
-kubectl logs -n logicmonitor -l "app.kubernetes.io/name=argus,app.kubernetes.io/instance=lmc" --tail=200
-```
-
----
-
-# Repository layout
-
-```text
-AKS-LogicMonitor-Monitoring/
-|-- README.md
-|-- values.example.yaml
-|-- values.rate-limit-tuned.example.yaml
-|-- scripts/
-|   |-- Connect-Aks.ps1
-|   |-- Export-LmValues.ps1
-|   |-- Get-LmHealth.ps1
-|   |-- Rebuild-ArgusCache.ps1
-|   `-- Show-LmConfig.ps1
-|-- docs/
-|   |-- HELM-VALUES.md
-|   |-- OPERATIONS.md
-|   |-- RATE-LIMIT-TUNING.md
-|   `-- TROUBLESHOOTING.md
-|-- SECURITY.md
-|-- CHANGELOG.md
-|-- .gitignore
-`-- LICENSE
-```
-
-# Security
-
-Never commit:
-
-- LogicMonitor Access IDs or Access Keys
-- Azure tenant or subscription IDs
-- customer names
-- production AKS cluster names
-- internal resource group names
-- LogicMonitor resource/container IDs from a real environment
-- kubeconfig files or authentication tokens
-
-Use the example files in this repository and create ignored local copies for real environments.
-
-See [`SECURITY.md`](SECURITY.md).
-
-# Official references
-
-- LogicMonitor — Installing the LM Container Helm Chart: https://www.logicmonitor.com/support/installing-the-lm-container-helm-chart
-- LogicMonitor — Disabling Resources from Monitoring: https://www.logicmonitor.com/support/disabling-resources-from-monitoring
-- LogicMonitor — Default Filtering for Kubernetes Resources: https://www.logicmonitor.com/support/default-filtering-for-kubernetes-resources
-- LogicMonitor — Kubernetes Monitoring Support Matrix: https://www.logicmonitor.com/support/monitoring/containers/kubernetes/support-matrix-for-kubernetes-monitoring
-- Microsoft — AKS Microsoft Entra authentication: https://learn.microsoft.com/azure/aks/entra-id-control-plane-authentication
-- Helm — `helm get values`: https://helm.sh/docs/helm/helm_get_values/
-- Helm — `helm show values`: https://helm.sh/docs/helm/helm_show_values/
-
-This is an independent engineering reference project and is not an official LogicMonitor repository.
+This isn't an official LogicMonitor repo.

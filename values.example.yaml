@@ -1,15 +1,17 @@
-# Environment-neutral example values.
-# Replace placeholders locally. Do not commit production credentials or IDs.
+# Copy this file to values.local.yaml and fill it in.
+# Keys don't go here. They go in the Kubernetes secret named below.
+
+global:
+  # Name of the secret that holds account, accessID and accessKey.
+  userDefinedSecret: "lm-credentials"
 
 argus:
+  # Name the cluster gets in LogicMonitor. Don't change it after install.
   clusterName: "<AKS_CLUSTER_NAME>"
-  clusterTreeParentID: <LOGICMONITOR_PARENT_ID>
+  # Number ID of the resource group the cluster goes under. 1 is the root group.
+  clusterTreeParentID: <LOGICMONITOR_PARENT_GROUP_ID>
+  # Number ID of the resource group Argus can add resources to.
   resourceContainerID: <LOGICMONITOR_RESOURCE_CONTAINER_ID>
 
   monitoring:
     disable: []
-
-global:
-  account: "<LOGICMONITOR_ACCOUNT>"
-  accessID: "<LOGICMONITOR_ACCESS_ID>"
-  accessKey: "<LOGICMONITOR_ACCESS_KEY>"
